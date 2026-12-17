@@ -1,4 +1,4 @@
-# OTF-CalibNet: Single-Frame Extrinsic Refinement for Synchronous LiDAR-Camera Systems
+# OTF-CalibNet: Single-Frame Extrinsic Refinement for UAV-Mounted Synchronous LiDAR-Camera Systems
 
 OTF-CalibNet estimates a rotation correction and a translation correction from
 one synchronized image–point-cloud pair. It uses synthetic perturbations for
