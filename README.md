@@ -23,8 +23,10 @@ Continuous physical sensor drift and embedded-platform performance are not evalu
 
 
 The dataset and inference pipeline share camera-z depth projection followed by
-5×5 max pooling. RGB is converted to grayscale for Canny (thresholds 100/200).
-Depth features are absolute 2D Laplacian responses, normalized per image.
+5×5 max pooling (stride 1, padding 2). RGB is converted to grayscale for Canny
+(thresholds 100/200, aperture size 3, L2 gradient magnitude). Depth features are
+absolute four-neighbor 2D Laplacian responses with replicated padding, divided
+by the per-image maximum magnitude (lower-bounded by 1e-6).
 Both input maps are single-channel and in [0,1]. There is no second depth
 scaling or feature-map pooling before the depth backbone.
 
@@ -56,8 +58,9 @@ checkpoint: pretrained weights are loaded after initialization and are not overw
 Default weights are 0.3, 0.3, 0.4. Spatial and point sums are computed per sample,
 then averaged over the batch. A bilinear depth splat permits depth supervision
 to backpropagate to the correction. Overlapping contributions are averaged and
-camera-z values are used. The formulas do not specify the discrete rasterizer,
-Sobel stencil, or occlusion convention; these are explicit implementation choices.
+camera-z values are used. The bilinear rasterizer averages contributions to each pixel rather than using
+nearest-depth occlusion selection. The gradient loss uses signed Sobel
+derivatives with zero padding, as described in the manuscript.
 
 ## Installation
 
@@ -70,21 +73,35 @@ No model weights are downloaded at module import.
 Organize KITTI odometry under `data/sequences/00`, ..., `data/sequences/21`,
 with each sequence containing `image_2`, `image_3`, `velodyne`, and `calib.txt`.
 `config.yml` selects 00–15 for training, 16–19 for validation, and 20–21 for testing.
-Reported pair counts are 31,176 / 9,004 / 3,553 (43,733 total).
+The manuscript's sequence-based split comprises 30,996 training, 9,004 validation,
+and 3,552 test pairs (43,552 total).
 
-Sequence IDs alone do not identify the exact retained frames. Supply the original
-frame-selection JSON through `dataset.frame_manifest`, mapping zero-padded sequence
-IDs to original frame indices, e.g. `{"00": [0, 1, 4], "01": [2, 3]}`. The loader
-checks actual split counts and does not silently trim or duplicate data to reach
-the reported totals. `--allow_count_mismatch` explicitly allows diagnostic runs
+| Split | Sequences | Pairs |
+| --- | --- | ---: |
+| Training | 00–15 | 30,996 |
+| Validation | 16–19 | 9,004 |
+| Test | 20–21 | 3,552 |
+
+The KITTI configuration uses camera 3, 0.1 m voxel downsampling, a 2.5-fold
+expanded camera field of view, and 4,096 sampled points during training.
+Evaluation retains all points after voxel downsampling and field-of-view filtering.
+
+With `dataset.frame_manifest: null` and `--skip_frame 1`, the loader selects all
+available frames listed for each configured sequence. If an experiment uses a
+specific subset, supply its frame-selection JSON through `dataset.frame_manifest`,
+mapping zero-padded sequence IDs to original frame indices (e.g.
+`{"00": [0, 1, 4], "01": [2, 3]}`). The loader checks actual split counts and does
+not silently trim or duplicate data to reach the configured totals. `--allow_count_mismatch` explicitly allows diagnostic runs
 on a different subset. A sequence-aware sampler prevents mixed image sizes and
 keeps incomplete batches rather than dropping frames.
 
 The self-collected dataset is described as 13,923 pairs, split by acquisition
 sequence in a 7:2:1 ratio. Its raw files, exact split manifest, and calibration
 metadata are not included; a dataset adapter and sequence manifest are needed to use it.
-The reported 640×480 image size belongs to that acquisition system. KITTI image
-size follows the loaded files and explicit `--resize_ratio`.
+The self-collected images are resized from 2048×1536 to 640×480 with corresponding
+intrinsic scaling. The UAV examples are qualitative and use a separately trained
+model. KITTI image size follows the loaded files and explicit `--resize_ratio`;
+the manuscript's timing measurements use 1241×376 RGB inputs.
 
 <p align="center">
   <a href="assets/figures/sensor-system.png"><img src="assets/figures/sensor-system.png" alt="Custom synchronized LiDAR-camera acquisition system and its hardware components" width="800"></a>
@@ -94,26 +111,56 @@ size follows the loaded files and explicit `--resize_ratio`.
 
 ## Training
 
+The manuscript specifies Adam, an initial learning rate of 0.001, batch size 16,
+100 epochs, 4,096 sampled points, global gradient clipping at 1.0, and loss
+weights (0.3, 0.3, 0.4). The following commands explicitly set the documented
+training parameters rather than relying on the script's generic defaults.
+Use a compatible RGB backbone checkpoint.
+
+**Larger perturbations (±10°, ±25 cm)**
+
 ```bash
 python train_otf.py --config config.yml --dataset_path ./data \
   --backbone_checkpoint /path/to/rgb_backbone.pth \
-  --max_deg 10 --max_tran 0.25 --alpha 0.3 --beta 0.3 --gama 0.4
+  --batch_size 16 --epoch 100 --lr0 0.001 --pcd_sample 4096 \
+  --max_deg 10 --max_tran 0.25 --alpha 0.3 --beta 0.3 --gama 0.4 \
+  --checkpoint_dir checkpoint/10deg_25cm
 ```
 
-Use `--from_scratch` only for a diagnostic run without RGB pretraining.
-Learning rate, epochs, point sampling and batch size are configurable through
-command-line arguments. Checkpoints include configuration, preprocessing settings,
+**Mild perturbations (±1°, ±10 cm)**
+
+```bash
+python train_otf.py --config config.yml --dataset_path ./data \
+  --backbone_checkpoint /path/to/rgb_backbone.pth \
+  --batch_size 16 --epoch 100 --lr0 0.001 --pcd_sample 4096 \
+  --max_deg 1 --max_tran 0.1 --alpha 0.3 --beta 0.3 --gama 0.4 \
+  --checkpoint_dir checkpoint/1deg_10cm
+```
+
+The two settings use independently trained models. Use `--from_scratch`
+only for a diagnostic run without RGB pretraining. Learning rate, epochs,
+point sampling and batch size remain configurable through command-line arguments. Checkpoints include configuration, preprocessing settings,
 and `implementation_version`. Resume requires matching configuration.
 Use checkpoints with matching architecture and preprocessing versions.
+Keep the original perturbation file (specified with `--perturb_file`) when
+repeating an evaluation on exactly the same disturbed inputs.
 
 ## Evaluation and synchronized timing
 
+Use the matching checkpoint for each independent training setting:
+
 ```bash
 python test_otf.py --config config.yml --dataset_path ./data \
-  --pretrained checkpoint/single_frame/best.pth --max_deg 10 --max_tran 0.25
+  --pretrained checkpoint/10deg_25cm/best.pth --max_deg 10 --max_tran 0.25 \
+  --res_dir res/10deg_25cm
+
+python test_otf.py --config config.yml --dataset_path ./data \
+  --pretrained checkpoint/1deg_10cm/best.pth --max_deg 1 --max_tran 0.1 \
+  --res_dir res/1deg_10cm
 ```
 
-For the smaller perturbation setting use `--max_deg 1 --max_tran 0.1`.
+These commands describe the respective experimental settings; running them
+requires trained checkpoints in the indicated directories.
 The test split is read from configuration. All selected frames are processed
 unless `--max_frames` is explicitly supplied. CUDA is synchronized before and
 after each measured interval. Evaluation disables autograd and uses one forward pass.
@@ -128,10 +175,11 @@ after each measured interval. Evaluation disables autograd and uses one forward 
 The two intervals are measured separately. Their difference is not a direct
 measurement of preprocessing cost. Output files contain per-frame errors,
 latency samples, statistics, device/software metadata and actual evaluated counts.
-Rotation metrics use XYZ Euler-angle differences; translation metrics compare
-inverse-transform translations. Axis means and vector L2 means are reported
-separately. Euler convention and table aggregation must match the original
-experiment configuration for a controlled comparison.
+Rotation metrics use absolute extrinsic XYZ Euler-angle differences;
+translation metrics compare inverse-transform translations. ARE and ATE are
+arithmetic averages over the three per-axis mean absolute errors, reported in
+degrees and centimeters, respectively. Vector L2 means are reported separately
+as diagnostics.
 
 ## Coordinate and output conventions
 
@@ -171,6 +219,32 @@ Reported mean latencies are 15.27 ms for network inference and 24.76 ms for the
 calibration pipeline on the stated workstation. These values are measurements reported in the paper; measured runtime depends
 on the hardware, input size and software environment. Literature baselines are quoted
 from their publications and are not reproduced under a common protocol.
+
+## Ablation settings
+
+The loss-weight experiments (Table III) can be configured through
+`--alpha`, `--beta`, and `--gama` in the larger-perturbation training command.
+Use independent checkpoint and result directories for each setting.
+
+| Task | alpha | beta | gama |
+| --- | ---: | ---: | ---: |
+| 1 | 0 | 1 | 0 |
+| 2 | 1 | 0 | 0 |
+| 3 | 0 | 0 | 1 |
+| 4 | 0.5 | 0.5 | 0 |
+| 5 | 0 | 0.5 | 0.5 |
+| 6 | 0.5 | 0 | 0.5 |
+| 7 | 0.3 | 0.3 | 0.4 |
+
+Table II compares the full network with variants without structural
+input extraction and without asymmetric branches. The commands in this
+README use the full network; they do not run the structural ablation variants.
+
+Files in `log/` include exploratory training and evaluation runs with
+different settings. Their recorded parameters apply to those runs.
+
+The reported figures are the manuscript's experimental measurements. Running
+the commands above with matching data and checkpoints produces a new measurement.
 
 ## Checks
 
